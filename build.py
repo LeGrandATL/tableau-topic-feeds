@@ -12,7 +12,9 @@ from urllib.parse import urljoin, urlsplit
 import xml.etree.ElementTree as ET
 
 from bs4 import BeautifulSoup
-from PIL import Image
+from PIL import Image, ImageOps
+from hashlib import sha256
+import os
 
 BLOG = "https://www.tableau.com/blog/"
 BASE = "https://legrandatl.github.io/tableau-topic-feeds/"
@@ -82,23 +84,36 @@ def merge():
                     record["recent"] = True
     return list(records.values())
 
-def probe(url, metadata):
+def preview(url):
+    """Cache only a small JPEG rendition. Publish it with the XML on Pages."""
     if not url:
         return None
-    if url not in metadata:
-        try:
-            raw = get(url)
-            with Image.open(BytesIO(raw)) as im:
-                if im.format not in ("JPEG","PNG","GIF","WEBP") or min(im.size)<100:
+    name = sha256(url.encode()).hexdigest()[:24] + ".jpg"
+    path = CACHE.parent / name
+    try:
+        if not path.exists():
+            with Image.open(BytesIO(get(url)), formats=("JPEG","PNG","GIF","WEBP")) as photo:
+                if min(photo.size) < 100 or photo.width * photo.height > 36000000:
                     return None
-                result = [Image.MIME[im.format], *im.size, len(raw)]
-                im.verify()
-            metadata[url] = result
-        except (OSError, ValueError, subprocess.SubprocessError, SyntaxError) as e:
-            print("Image unavailable", url, str(e))
-            return None
-    return dict(url=url, type=metadata[url][0], width=str(metadata[url][1]),
-                height=str(metadata[url][2]), fileSize=str(metadata[url][3]))
+                photo.thumbnail((640, 400), Image.Resampling.LANCZOS)
+                scaled = ImageOps.exif_transpose(photo).convert("RGBA")
+                background = Image.new("RGB", scaled.size, "white")
+                background.paste(scaled, mask=scaled.getchannel("A"))
+                buf = BytesIO()
+                background.save(buf, format="JPEG", quality=85, optimize=True)
+                tmp = path.with_suffix(f".{id(buf)}.tmp")
+                tmp.write_bytes(buf.getvalue())
+                os.replace(tmp, path)
+        data = path.read_bytes()
+        with Image.open(BytesIO(data), formats=("JPEG",)) as photo:
+            width, height = photo.size
+            photo.verify()
+        (OUT / "previews" / name).write_bytes(data)
+        return dict(url=BASE+"previews/"+name, type="image/jpeg", width=str(width),
+                    height=str(height), fileSize=str(len(data)))
+    except (OSError, ValueError, SyntaxError, subprocess.SubprocessError) as e:
+        print("Preview unavailable",url,str(e))
+        return None
 
 def enrich(row, metadata):
     link, thumb = row["link"], row["thumb"]
@@ -114,8 +129,7 @@ def enrich(row, metadata):
             print("No date for", link)
     row["published"] = dt
     original = re.sub(r"/styles/[^/]+/public/", "/", thumb.split("?")[0])
-    large, small = probe(original,metadata), probe(thumb,metadata)
-    row["large"], row["small"] = large or small, small or large
+    row["preview"] = preview(original) or preview(thumb)
 
 def field(node, name, value, **attrs):
     if ":" in name:
@@ -143,7 +157,7 @@ def write_feed(slug, title, home, rows):
         for category in dict.fromkeys([TOPICS[t] for t in row["topics"]]+[row["label"]]):
             if category:
                 field(item,"category",category)
-        big, sm = row["large"],row["small"]
+        big = sm = row["preview"]
         body = ""
         if big:
             field(item,"media:thumbnail",None,**{n:sm[n] for n in ("url","width","height")})
@@ -166,14 +180,18 @@ def write_feed(slug, title, home, rows):
 
 def main():
     rows = merge()
-    metadata = json.loads(CACHE.read_text()) if CACHE.exists() else {}
+    CACHE.parent.mkdir(exist_ok=True)
+    (OUT / "previews").mkdir(parents=True,exist_ok=True)
+    old = json.loads(CACHE.read_text()) if CACHE.exists() else {}
+    metadata = {k:v for k,v in old.items() if k.startswith(BLOG)}
     with ThreadPoolExecutor(4) as pool:
         list(pool.map(lambda row: enrich(row,metadata), rows))
     rows.sort(key=lambda r:r["published"] or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
-    OUT.mkdir(exist_ok=True)
     feeds = [write_feed("tableau-blogs","Tableau Blogs",BLOG+"all-stories",rows),
              write_feed("all-stories","Tableau | All Stories",BLOG+"all-stories",[r for r in rows if r["recent"]]),
              write_feed("topics","Tableau | Seven Topics",BLOG[:-1],[r for r in rows if r["topics"]])]
+    # Separate address for readers that cached the original feed before previews.
+    write_feed("tableau","Tableau Blogs",BLOG+"all-stories",rows)
     for key,title in TOPICS.items():
         feeds.append(write_feed(key,title,SOURCES[key],[r for r in rows if key in r["topics"]]))
     (OUT/"index.html").write_text("""<!doctype html><html lang="en"><meta charset="utf-8">
@@ -184,8 +202,7 @@ a{color:#0468a5}li{padding:.35em 0}h1,h2{line-height:1.25}small{color:#52697d}</
 <h1>Tableau blog feeds</h1><p>For one subscription, copy the link to Tableau Blogs into your reader.
 It combines six recent pages of All Stories with seven topic pages and removes repeated article URLs.</p>
 <ul>""" + feeds[0] + "</ul><h2>Alternatives</h2><ul>"+"".join(feeds[1:])+
-        '</ul><small>Unofficial feeds. Articles and images come from the <a href="'+BLOG+'all-stories">Tableau Blog</a>.</small></html>',encoding="utf-8")
-    CACHE.parent.mkdir(exist_ok=True)
+        '</ul><small>Unofficial feeds. Articles and original images come from the <a href="'+BLOG+'all-stories">Tableau Blog</a>. This site hosts small JPEG previews.</small></html>',encoding="utf-8")
     CACHE.write_text(json.dumps(metadata,sort_keys=True))
 
 if __name__=="__main__":
